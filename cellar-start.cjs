@@ -31,7 +31,7 @@ const crypto = require("node:crypto");
 // (require.main으로 구분하면 pm2처럼 ESM 방식으로 불러오는 실행 환경에서 정상 실행까지 막혀서 execArgv로만 본다)
 if (process.execArgv.some((a) => a === "-e" || a === "--eval" || a === "-p" || a === "--print" || /^--(eval|print)=/.test(a))) throw new Error("cellar-start.cjs는 node -e 로 불러올 수 없어요(직접 실행하는 파일이에요)");
 
-const VERSION = "0.1.3";
+const VERSION = "0.1.4";
 // 분석 엔진 버전: 엔진 파일 첫 줄 배너(// Dusk Atelier vX.Y.Z 분석 엔진)를 시작할 때 한 번 읽는다(엔진을 불러오지는 않음). /cellar/health의 engine 값.
 const ENGINE_VERSION = (() => { try { const head = require("node:fs").readFileSync(require("node:path").join(__dirname, "engine", "atelier-engine.mjs"), "utf8").slice(0, 300); return /Dusk Atelier v(\d+\.\d+\.\d+)/.exec(head)?.[1] ?? ""; } catch { return ""; } })();
 const argv = process.argv.slice(2);
@@ -127,6 +127,12 @@ if (flag("--role-server")) {
           if (!got) return send(res, 404, { ok: false, error: "없는 키예요" });
           // ifRev: 플러그인이 이미 가진 rev와 같으면 값을 빼고 보낸다(큰 기억 폴더를 매번 다시 받지 않게)
           if (url.searchParams.get("ifRev") === String(got.rev)) return send(res, 200, { ok: true, key, rev: got.rev, updatedAt: got.updatedAt, same: true });
+          // pack=1: 큰 값은 gzip+base64로 담아 보낸다(기억 6MB → 약 1.5MB). HTTP 압축(content-encoding)은 쓰지 않는다:
+          // 플러그인 요청은 리스 서버 프록시(/proxy2)를 거치는데, 프록시가 압축을 풀어 다시 보내서 폰까지는 줄지 않고, 리스 본가는 content-length를 그대로 넘겨 답이 잘릴 수 있다(신고 #336).
+          if (url.searchParams.get("pack") === "1" && typeof got.value === "string" && got.value.length > 65536) {
+            const { value, ...rest } = got, gz = await new Promise((ok, no) => require("node:zlib").gzip(Buffer.from(value, "utf8"), { level: 5 }, (e, b) => (e ? no(e) : ok(b))));
+            return send(res, 200, { ok: true, ...rest, gz: gz.toString("base64"), len: value.length });
+          }
           return send(res, 200, { ok: true, ...got });
         }
         if (req.method === "PUT") { const b = await readJson(req); return send(res, 200, mem.put(key, b.value, b)); }

@@ -85,7 +85,7 @@ test("기억 저장소 주소: 쓰기·읽기·목록·충돌·재전송·삭제
     assert.deepEqual(h.features, ["mem", "update", "backup", "analysis", "analysis-relay"]);
     const an = await fetch(`http://127.0.0.1:${p}/cellar/analysis`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "status" }) }).then((r) => r.json());
     assert.equal(an.ok, true); assert.equal(an.available, true); assert.equal(an.job, null);
-    assert.equal(h.version, "0.1.3"); assert.match(h.engine, /^\d+\.\d+\.\d+$/, "health에 분석 엔진 버전");
+    assert.equal(h.version, "0.1.4"); assert.match(h.engine, /^\d+\.\d+\.\d+$/, "health에 분석 엔진 버전");
     assert.equal((await call("GET", `${base}/${K}`)).status, 404);
     const w1 = await call("PUT", `${base}/${K}`, { value: '{"n":1}', baseRev: 0, opId: "a1" });
     assert.equal(w1.json.rev, 1);
@@ -96,6 +96,13 @@ test("기억 저장소 주소: 쓰기·읽기·목록·충돌·재전송·삭제
     const same = (await call("GET", `${base}/${K}?ifRev=1`)).json;
     assert.equal(same.same, true); assert.equal(same.value, undefined, "rev가 같으면 값을 빼고 보낸다");
     assert.equal((await call("GET", `${base}/${K}?ifRev=0`)).json.value, '{"n":1}');
+    // 신고 #336: pack=1이면 큰 값만 눌러 담아 보낸다. 작은 값과 pack 없는 요청은 예전 그대로
+    assert.equal((await call("GET", `${base}/${K}?pack=1`)).json.value, '{"n":1}');
+    const BIG = "dusk.mem.v3.f.big", text = JSON.stringify({ a: "기억 😀 ".repeat(40000) }); await call("PUT", `${base}/${BIG}`, { value: text });
+    const pk = (await call("GET", `${base}/${BIG}?pack=1`)).json; assert.equal(pk.value, undefined); assert.equal(pk.rev, 1); assert.equal(pk.len, text.length);
+    assert.equal((await import("node:zlib")).gunzipSync(Buffer.from(pk.gz, "base64")).toString("utf8"), text); assert.ok(pk.gz.length < text.length / 4);
+    assert.equal((await call("GET", `${base}/${BIG}`)).json.value, text); assert.equal((await call("GET", `${base}/${BIG}?ifRev=1&pack=1`)).json.same, true);
+    await call("DELETE", `${base}/${BIG}`);
     const b = await call("POST", `${base}/batch`, { ops: [{ op: "put", key: "dusk.mem.v3.index", value: "idx", baseRev: 0 }, { op: "put", key: K, value: "no", baseRev: 0 }] });
     assert.equal(b.json.results[0].ok, true); assert.equal(b.json.results[1].conflict, true);
     assert.deepEqual((await call("GET", `${base}?prefix=dusk.mem.v3.f.`)).json.items.map((x) => x.key), [K]);
