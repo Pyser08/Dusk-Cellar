@@ -31,7 +31,7 @@ const crypto = require("node:crypto");
 // (require.main으로 구분하면 pm2처럼 ESM 방식으로 불러오는 실행 환경에서 정상 실행까지 막혀서 execArgv로만 본다)
 if (process.execArgv.some((a) => a === "-e" || a === "--eval" || a === "-p" || a === "--print" || /^--(eval|print)=/.test(a))) throw new Error("cellar-start.cjs는 node -e 로 불러올 수 없어요(직접 실행하는 파일이에요)");
 
-const VERSION = "0.1.4";
+const VERSION = "0.1.5";
 // 분석 엔진 버전: 엔진 파일 첫 줄 배너(// Dusk Atelier vX.Y.Z 분석 엔진)를 시작할 때 한 번 읽는다(엔진을 불러오지는 않음). /cellar/health의 engine 값.
 const ENGINE_VERSION = (() => { try { const head = require("node:fs").readFileSync(require("node:path").join(__dirname, "engine", "atelier-engine.mjs"), "utf8").slice(0, 300); return /Dusk Atelier v(\d+\.\d+\.\d+)/.exec(head)?.[1] ?? ""; } catch { return ""; } })();
 const argv = process.argv.slice(2);

@@ -166,3 +166,54 @@ test("오래 남은 .tmp 백업 폴더는 새 백업 때 정리", async () => {
   await w.b.create();
   assert.equal(fs.existsSync(stale), false);
 });
+
+// ── Dusk 신고 #384: 서버 백업이 0/0에서 멈춰 있고 끝나지 않음 ──
+const { spawn } = require("node:child_process");
+const makeDb = (file, mode, mb) => {
+  const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync(file);
+  db.exec(`PRAGMA journal_mode=${mode}; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); CREATE TABLE n(x); BEGIN`);
+  const ins = db.prepare("INSERT INTO t(v) VALUES (?)"), buf = Buffer.alloc(20000, 7);
+  for (let i = 0; i < mb * 50; i++) ins.run(buf);
+  db.exec("COMMIT"); db.close();
+};
+// 다른 프로그램(리스)이 ms마다 DB에 쓴다
+async function writer(file, ms) {
+  const p = spawn(process.execPath, ["--no-warnings", "-e", `const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(${JSON.stringify(file)});d.exec("PRAGMA busy_timeout=2000");let ok=0,bad=0;setInterval(()=>{try{d.exec("INSERT INTO n VALUES(1)");ok++}catch{bad++}if(ok===1)console.log("go")},${ms});process.on("message",()=>{process.send({ok,bad});process.exit()})`], { stdio: ["ignore", "pipe", "inherit", "ipc"] });
+  await new Promise((r) => p.stdout.once("data", r));
+  return { stop: () => new Promise((r) => { p.once("message", r); p.send("끝"); }), kill: () => p.kill() };
+}
+const finish = async (b, sec) => { const end = Date.now() + sec * 1000; while (!b.status().finishedAt && Date.now() < end) await new Promise((r) => setTimeout(r, 2)); return b.status(); };
+
+test("#384: 리스가 DB에 쉬지 않고 쓰는 동안에도 백업이 끝나고(WAL), 리스의 저장을 막지 않는다", async () => {
+  const w = world(), f = path.join(w.save, "risuai.db"); makeDb(f, "WAL", 60);
+  const wr = await writer(f, 5);
+  try {
+    w.b.startCreate({}); const j = await finish(w.b, 20);
+    assert.ok(j.finishedAt, "20초 안에 끝난다"); assert.equal(j.error, ""); assert.equal(j.done, j.total); assert.equal(j.db, null);
+    const s = await wr.stop(); assert.ok(s.ok > 0); assert.equal(s.bad, 0, "백업하는 동안 막힌 저장이 없다");
+    const { DatabaseSync } = require("node:sqlite"), c = new DatabaseSync(path.join(w.data, "backups", j.result.id, "save", "risuai.db"), { readOnly: true });
+    assert.equal(c.prepare("PRAGMA integrity_check").get().integrity_check, "ok"); assert.equal(c.prepare("SELECT count(*) AS n FROM t").get().n, 3000); c.close();
+  } finally { wr.kill(); }
+});
+test("#384: DB를 담는 동안 파일 수와 담은 양이 보인다(0/0으로 있지 않는다)", async () => {
+  const w = world(); makeDb(path.join(w.save, "risuai.db"), "WAL", 60); w.b.startCreate({}); const seen = []; const j = w.b.status();
+  while (!j.finishedAt) { if (j.db) seen.push([j.total, j.db.name, j.db.done, j.db.total]); await new Promise((r) => setImmediate(r)); }
+  assert.equal(j.error, ""); assert.ok(seen.length); assert.ok(seen.every(([n, name]) => n === 4 && name === "risuai.db"), "세이브 파일 4개를 처음부터 안다");
+  assert.ok(seen.some(([, , d, t]) => d > 0 && d < t), "중간 진행이 보인다"); for (let i = 1; i < seen.length; i++) assert.ok(seen[i][2] >= seen[i - 1][2], "뒤로 가지 않는다");
+});
+test("#384: 다른 프로그램이 DB를 통째로 잠갔으면 기다리지 않고 까닭을 말한다", async () => {
+  const w = world(), f = path.join(w.save, "risuai.db"); makeDb(f, "DELETE", 1);
+  const { DatabaseSync } = require("node:sqlite"), lock = new DatabaseSync(f); lock.exec("BEGIN EXCLUSIVE");
+  try { w.b.startCreate({}); const j = await finish(w.b, 10); assert.ok(j.finishedAt); assert.match(j.error, /잠그고 있어서/); } finally { lock.exec("ROLLBACK"); lock.close(); }
+  assert.equal(w.b.list().length, 0); assert.ok((await w.b.create()).id, "풀리면 다시 된다");
+});
+test("#384: WAL이 아닌 DB에 계속 쓰면 끝나거나 까닭을 말하고 그만둔다(끝없이 되풀이하지 않는다)", async () => {
+  const w = world(), f = path.join(w.save, "other.db"); makeDb(f, "DELETE", 120); const wr = await writer(f, 1);
+  try { w.b.startCreate({}); const j = await finish(w.b, 30); assert.ok(j.finishedAt, "30초 안에 결론이 난다"); if (j.error) assert.match(j.error, /계속 저장해서/); } finally { wr.kill(); }
+});
+test("디스크 확인은 DB를 담기 전에 한 번만 센다(담은 뒤에 재면 DB 크기만큼을 두 번 요구했다)", async () => {
+  const w = world(), fsp = require("node:fs/promises"), was = fsp.statfs, MB = 1048576; makeDb(path.join(w.save, "risuai.db"), "WAL", 8);
+  const size = (d) => fs.existsSync(d) ? fs.readdirSync(d, { withFileTypes: true, recursive: true }).filter((e) => e.isFile()).reduce((n, e) => n + fs.statSync(path.join(e.parentPath ?? e.path, e.name)).size, 0) : 0;
+  let room = 12 * MB; fsp.statfs = async () => ({ blocks: 1000, bsize: 1, bavail: 2 * 1024 ** 3 + room - size(path.join(w.data, "backups")) });
+  try { assert.ok((await w.b.create()).id, "8MB를 담을 12MB가 있으면 된다"); room = 14 * MB; await assert.rejects(w.b.create(), /디스크 공간이 부족/, "정말 모자라면 담기 전에 말한다"); } finally { fsp.statfs = was; }
+});

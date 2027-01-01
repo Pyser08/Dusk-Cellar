@@ -30,13 +30,39 @@ function sqlite() {
   }
   return sqliteMod?.backup ? sqliteMod : null;
 }
-async function sqliteBackup(src, dst) {
+// 온라인 백업은 조각조각 복사하는데, 그 사이 다른 프로그램(리스)이 DB에 쓰면 처음부터 다시 시작한다. 리스가 자주 저장하면 영영 안 끝났다(0/0에서 멈춘 것처럼 보임).
+//   · WAL(PocketRisu): 읽기 거래를 잡고 복사한다. 그 순간의 내용을 끝까지 보므로 다시 시작하지 않고, 리스의 저장도 막지 않는다.
+//   · 그 밖의 방식: 거래를 잡으면 리스가 저장하지 못한다 → 잡지 않고 크게 나눠 복사하고, 자꾸 다시 시작되면 까닭을 말하고 그만둔다.
+const RESTARTS = 20;
+async function sqliteBackup(src, dst, onProgress = () => {}) {
   const m = sqlite();
   if (!m) throw Object.assign(new Error("이 Node에는 SQLite 백업 기능이 없어요(Node 22.16 이상 필요)"), { status: 500 });
   await fsp.mkdir(path.dirname(dst), { recursive: true });
   await fsp.rm(dst, { force: true });
   const db = new m.DatabaseSync(src, { readOnly: true });
-  try { await m.backup(db, dst); } finally { db.close(); }
+  try {
+    let wal;
+    // 여기서 한 번 읽어 본다: 다른 프로그램이 DB를 통째로 잠가 두었으면 복사가 말없이 끝없이 기다린다
+    try {
+      db.exec("PRAGMA busy_timeout=3000");
+      wal = String(db.prepare("PRAGMA journal_mode").get()?.journal_mode ?? "").toLowerCase() === "wal";
+      if (wal) db.exec("BEGIN");
+      db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+    } catch (e) {
+      if (/locked|busy/i.test(String(e?.message))) throw Object.assign(new Error(`다른 프로그램이 데이터베이스를 잠그고 있어서 백업하지 못했어요(${path.basename(src)}). 잠시 뒤 다시 눌러 주세요`), { status: 409 });
+      throw e;
+    }
+    const size = Number(db.prepare("PRAGMA page_size").get()?.page_size) || 4096;
+    let left = Infinity, again = 0;   // again: 앞으로 나아가지 못한 횟수(처음부터 다시 시작했거나 잠겨 있었다)
+    await m.backup(db, dst, {
+      rate: wal ? 2000 : 8000,
+      progress: ({ totalPages, remainingPages }) => {
+        if (remainingPages >= left && ++again > RESTARTS) throw Object.assign(new Error(`백업하는 동안 리스가 계속 저장해서 데이터베이스를 끝까지 담지 못했어요(${path.basename(src)}). 리스를 잠깐 쉬게 한 뒤 다시 눌러 주세요`), { status: 409 });
+        left = remainingPages;
+        onProgress((totalPages - remainingPages) * size, totalPages * size);
+      },
+    });
+  } finally { db.close(); }
 }
 
 // 폴더 안의 파일 목록: { "상대/경로": [size, mtimeMs] } — 심볼릭 링크·특수 파일은 건너뛴다
@@ -79,7 +105,7 @@ function createBackups({ dataDir, saveDir, memDir = path.join(dataDir, "mem"), k
   const root = path.join(dataDir, "backups");
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const sources = () => [["save", saveDir], ["mem", memDir]];
-  let job = null;   // { kind, phase, done, total, bytes, startedAt, error, result }
+  let job = null;   // { kind, phase, done, total, bytes, startedAt, error, result, db }
 
   const readManifest = (id) => { try { return JSON.parse(fs.readFileSync(path.join(root, id, "manifest.json"), "utf8")); } catch { return null; } };
   const ids = () => fs.readdirSync(root).filter((d) => ID_RE.test(d) && fs.existsSync(path.join(root, d, "manifest.json"))).sort();
@@ -121,20 +147,23 @@ function createBackups({ dataDir, saveDir, memDir = path.join(dataDir, "mem"), k
         // 비어 있는 세이브를 '백업'으로 남기면, 나중에 복원할 때 세이브 전체가 지워진다 → 만들지 않는다
         if (name === "save" && !Object.keys(files).length) throw Object.assign(new Error("세이브 폴더에 파일이 하나도 없어서 백업하지 않았어요(주소가 맞는지 확인해 주세요)"), { status: 422 });
         const before = prev?.sources?.[name] ?? {};
-        // SQLite는 온라인 백업으로 먼저(내용이 계속 바뀌므로 링크하지 않고 매번 새로)
-        for (const r of sqliteFiles) {
-          const dst = path.join(tmp, name, r);
-          await sqliteBackup(path.join(src, r), dst);
-          const st = await fsp.stat(dst);
-          files[r] = [st.size, Math.round(st.mtimeMs)];
-          manifest.copied++;
-        }
-        const got = Object.fromEntries([...sqliteFiles].map((r) => [r, files[r]]));
-        // 디스크 확인: 새로 복사할 양 + 여유 64MB
+        // 디스크 확인: 새로 복사할 양 + 여유. 복사하기 전에 잰다(DB를 담은 뒤에 재면 이미 담은 만큼을 한 번 더 요구했다)
         const need = Object.entries(files).reduce((n, [r, m]) => n + (same(m, before[r]) ? 0 : m[0]), 0);
         const free = await freeBytes(root);
         if (need + await reserveBytes(root) > free) throw Object.assign(new Error(`디스크 공간이 부족해요(필요 ${Math.ceil(need / 1048576)}MB + 리스를 위한 여유 ${Math.ceil(await reserveBytes(root) / 1048576)}MB, 남음 ${Math.floor(free / 1048576)}MB)`), { status: 507 });
-        if (job) { job.phase = name; job.total += Object.keys(files).length; job.done += sqliteFiles.size; }
+        // 몇 개인지 먼저 알린다: DB를 다 담은 뒤에야 알려서, 그동안 내내 0/0으로 보였다
+        if (job) { job.phase = name; job.total += Object.keys(files).length; }
+        // SQLite는 온라인 백업으로 먼저(내용이 계속 바뀌므로 링크하지 않고 매번 새로)
+        for (const r of sqliteFiles) {
+          const dst = path.join(tmp, name, r);
+          if (job) job.db = { name: path.basename(r), done: 0, total: files[r][0] };
+          await sqliteBackup(path.join(src, r), dst, (done, total) => { if (job) { job.db.done = done; job.db.total = total; } });
+          const st = await fsp.stat(dst);
+          files[r] = [st.size, Math.round(st.mtimeMs)];
+          manifest.copied++;
+          if (job) { job.db = null; job.done++; job.bytes += st.size; }
+        }
+        const got = Object.fromEntries([...sqliteFiles].map((r) => [r, files[r]]));
         let settled = false;
         for (let pass = 0; pass < 3; pass++) {
           const todo = Object.entries(files).filter(([r, m]) => !sqliteFiles.has(r) && !same(got[r], m));
@@ -234,9 +263,9 @@ function createBackups({ dataDir, saveDir, memDir = path.join(dataDir, "mem"), k
   // 오래 걸리는 백업은 작업으로 돌리고 상태를 물어보게 한다(한 번에 하나)
   function startCreate(opts) {
     if (job && !job.finishedAt) throw Object.assign(new Error("이미 백업 중이에요"), { status: 409 });
-    job = { kind: "backup", phase: "scan", done: 0, total: 0, bytes: 0, startedAt: Date.now(), finishedAt: 0, error: "", result: null };
+    job = { kind: "backup", phase: "scan", done: 0, total: 0, bytes: 0, startedAt: Date.now(), finishedAt: 0, error: "", result: null, db: null };   // db: 지금 담는 데이터베이스 { name, done, total }(바이트)
     const j = job;
-    create(opts).then((r) => { j.result = r; }, (e) => { j.error = String(e?.message ?? e); }).finally(() => { j.finishedAt = Date.now(); j.phase = "done"; });
+    create(opts).then((r) => { j.result = r; }, (e) => { j.error = String(e?.message ?? e); }).finally(() => { j.finishedAt = Date.now(); j.phase = "done"; j.db = null; });
     return j;
   }
 
